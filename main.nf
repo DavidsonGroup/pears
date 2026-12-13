@@ -23,11 +23,12 @@ include { downloadReferences } from './modules/download_references.nf'
 include { genFusionTargets ; mergeFusionTargetLists } from './modules/gen_fusion_targets.nf'
 include { prepareIncludeList } from './modules/prepare_include_list.nf'
 include { calculateReadLength } from './modules/calculate_read_length.nf'
-include { buildSTARIndex; runSTARSolo } from './modules/star_solo.nf'
+include { buildSTARIndex; runSTAR } from './modules/star.nf'
+include { buildBarcodeList; demultiplexReadsDirect; collectTargetReadIDs; extractTargetReads; demultiplexReads; demultiplexReadsVisiumHD; transferBarcodesToBAM } from './modules/demultiplex.nf'
 include { runFuscia } from './modules/fuscia.nf'
-include { getFusionReadsFlexiplex; getBarcodesFlexiplex } from './modules/flexiplex.nf'
-include { formatFuscia; formatFlexiplex; formatArriba ; combineFusionCalls ; convertToSpatialBarcodes } from './modules/formatting.nf'
-include { runArriba ; getFusionReadsArriba; getBarcodesArriba ; get_novel_fusions } from './modules/arriba.nf'
+include { getFusionReadsFlexiplex; getFusionCallsFlexiplex } from './modules/flexiplex.nf'
+include { formatFuscia ; combineFusionCalls ; convertToSpatialBarcodes } from './modules/formatting.nf'
+include { runArriba ; getFusionReadsArriba; getFusionCallsArriba ; get_novel_fusions } from './modules/arriba.nf'
 
 // Calculate barcode length from first line of barcode file (handles gzipped files)
 def getBarcodeLength(barcode_path) {
@@ -51,6 +52,11 @@ def getBarcodeLength(barcode_path) {
 	}
 	return first_line.length()
 }
+
+// Fresh channels of the input FASTQs, so that they can be consumed by more
+// than one process
+def read1_files() { channel.fromPath(params.fastq_r1).collect() }
+def read2_files() { channel.fromPath(params.fastq_r2).collect() }
 
 workflow {
 	log.info pears_banner()
@@ -123,8 +129,7 @@ workflow {
 	// Build STAR index if not already provided via pre-built references
 	if (!params.star_genome_index) {
 		// Calculate R2 read length for STAR index generation
-		r2_files = channel.fromPath(params.fastq_r2).collect()
-		read_length = calculateReadLength(r2_files)
+		read_length = calculateReadLength(read2_files())
 
 		star_index = buildSTARIndex(
 			ref_fasta,
@@ -133,16 +138,14 @@ workflow {
 		)
 	}
 
-	star_solo_result = runSTARSolo(
-		channel.fromPath(params.fastq_r1).collect(),
-		channel.fromPath(params.fastq_r2).collect(),
+	// Align the cDNA read (R2); barcodes come from the demultiplexing table
+	star_result = runSTAR(
+		read2_files(),
 		star_index,
-		include_list,
-		umi_length,
 		params.protocol
 	)
 
-	arriba_output = runArriba(star_solo_result.arriba_bam, ref_fasta, ref_gtf)
+	arriba_output = runArriba(star_result.arriba_bam, ref_fasta, ref_gtf)
 
 	final_target_list = params.known_fusions_list ? file(params.known_fusions_list) : null
 
@@ -176,40 +179,75 @@ workflow {
 			)
 		}
 
-	fuscia_result = runFuscia(fusion_target_rows, star_solo_result.bam, star_solo_result.bam_index, params.fuscia_mapqual)
+	// The read ID lists for every fusion are gathered so that the barcode
+	// table is scanned once rather than once per fusion
 	flexiplex_reads = getFusionReadsFlexiplex(
 		fusion_target_rows,
-		channel.fromPath(params.fastq_r1).collect(),
-		channel.fromPath(params.fastq_r2).collect(),
-	)
-	flexiplex_result = getBarcodesFlexiplex(
-                                 flexiplex_reads,
-                                 include_list,
-                                 flexiplex_demultiplex_options,
-				 params.protocol
-        )
+		read2_files()
+	).read_ids \
+		| map { fusion_name, read_ids -> read_ids } \
+		| collect
 
 	arriba_reads = getFusionReadsArriba(
                 fusion_target_rows,
-		arriba_output,
-                channel.fromPath(params.fastq_r1).collect(),
+		arriba_output
+	) \
+		| map { fusion_name, read_ids -> read_ids } \
+		| collect
+
+	// Demultiplex. Only the reads that need a barcode are demultiplexed: the
+	// reads over the fusion targets in the BAM, which is what fuscia
+	// inspects, plus the fusion-supporting reads arriba and flexiplex found.
+	target_read_ids = collectTargetReadIDs(
+		star_result.bam,
+		star_result.bam_index,
+		fusion_targets,
+		flexiplex_reads.mix(arriba_reads).collect()
 	)
-	arriba_result = getBarcodesArriba(
-                                 arriba_reads,
-                                 include_list,
-                                 flexiplex_demultiplex_options,
-                                 params.protocol
+	demultiplex_input = extractTargetReads(read1_files(), target_read_ids)
+
+	// a supplied list of called cells is used in place of the inclusion list
+	barcode_inclusion_list = params.barcode_list ? channel.value(file(params.barcode_list)) : include_list
+
+	// Assign the barcodes, against candidates taken from the reads themselves.
+	// VisiumHD uses flexiplex, whose two-stage search handles the split spot
+	// barcode; --demultiplexer flexiplex uses it for the rest too.
+	if (params.protocol == "10x-3prime-visiumHD") {
+		barcode_table = demultiplexReadsVisiumHD(demultiplex_input, include_list)
+	} else if (params.demultiplexer == "direct") {
+		barcode_table = demultiplexReadsDirect(
+			demultiplex_input,
+			barcode_inclusion_list,
+			barcode_length,
+			umi_length
+		)
+	} else {
+		barcode_table = demultiplexReads(
+			demultiplex_input,
+			buildBarcodeList(demultiplex_input, barcode_inclusion_list, barcode_length),
+			flexiplex_demultiplex_options
+		)
+	}
+
+	// Write the demultiplexed barcodes onto the BAM as CB/UB tags for fuscia.
+	// Taking fusion_targets as input keeps this downstream of arriba: with
+	// discover_fusions the target list is not complete until get_novel_fusions
+	// has read the arriba output, so the tagged regions cover the novel
+	// fusions as well as the known ones.
+	tagged_bam = transferBarcodesToBAM(
+		star_result.bam,
+		star_result.bam_index,
+		barcode_table,
+		fusion_targets
 	)
 
-	// collapse each into a single emission
-	fuscia_collected = fuscia_result | collect
-	flexiplex_collected = flexiplex_result | collect
-	arriba_collected = arriba_result | collect
+	fuscia_result = runFuscia(fusion_target_rows, tagged_bam.bam, tagged_bam.bam_index, params.fuscia_mapqual)
 
-	// formatting
-	fuscia_final = formatFuscia(fuscia_collected, "fuscia_fusion_calls.csv")
-	flexiplex_final = formatFlexiplex(flexiplex_collected, "flexiplex_fusion_calls.csv", params.protocol)
-	arriba_final = formatArriba(arriba_collected, "arriba_fusion_calls.csv", params.protocol)
+	flexiplex_final = getFusionCallsFlexiplex(flexiplex_reads, barcode_table)
+	arriba_final = getFusionCallsArriba(arriba_reads, barcode_table)
+
+	// fuscia writes one file per fusion, so those still need collecting
+	fuscia_final = formatFuscia(fuscia_result | collect, "fuscia_fusion_calls.csv")
 
 	combined = combineFusionCalls(arriba_final,flexiplex_final,fuscia_final)
 

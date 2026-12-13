@@ -16,57 +16,6 @@ process formatFuscia {
 	"""
 }
 
-process formatFlexiplex {
-	label 'process_tiny'
-	publishDir "${params.out_dir}", mode: 'copy'
-
-	input:
-	path(barcode_files)
-	val(output_file)
-	val(protocol)
-
-	output:
-	path("${output_file}")
-
-	script:
-	def input_files = barcode_files.collect { f -> f.name }.join(' ')
-
-	if (protocol == "10x-3prime-visiumHD") {
-	"""
-		format_barcodes.py --type flexiplex_hd --output '${output_file}' ${input_files}
-	"""
-	} else {
-	"""
-		format_barcodes.py --type flexiplex --output '${output_file}' ${input_files}
-	"""
-	}
-}
-
-process formatArriba {
-	label 'process_tiny'
-	publishDir "${params.out_dir}", mode: 'copy'
-
-	input:
-	path(barcode_files)
-	val(output_file)
-	val(protocol)
-
-	output:
-	path("${output_file}")
-
-	script:
-	def input_files = barcode_files.collect { f -> f.name }.join(' ')
-	if (protocol == "10x-3prime-visiumHD") {
-	"""
-	format_barcodes.py --type arriba_hd --output '${output_file}' ${input_files}
-	"""
-	} else {
-	"""
-	format_barcodes.py --type arriba --output '${output_file}' ${input_files}
-	"""
-	}
-}
-
 process combineFusionCalls {
     tag "combine fusion calls"
     publishDir "${params.out_dir}", mode: 'copy'
@@ -94,7 +43,7 @@ process convertToSpatialBarcodes {
 
     input:
     path combined_csv
-    path whitelist
+    path inclusion_list
     val  bin_size
 
     output:
@@ -104,7 +53,7 @@ process convertToSpatialBarcodes {
     """
     convert_barcodes_spatial.py \
         --input $combined_csv \
-        --whitelist $whitelist \
+        --inclusion-list $inclusion_list \
         --bin-size $bin_size \
         --output combined_fusions_spatial.csv
     """
